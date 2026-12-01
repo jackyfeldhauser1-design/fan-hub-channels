@@ -48,17 +48,33 @@ async function healthResponse(): Promise<Response> {
   const checks = {
     app: "ok",
     timestamp: new Date().toISOString(),
-    database: "unknown",
-    telegram: "unknown",
+    database: "unavailable",
+    telegram: "unchecked",
   };
-  const supabaseUrl = process.env["SUPABASE_URL"] || process.env["VITE_SUPABASE_URL"] || "";
-  const publishableKey =
-    process.env["SUPABASE_PUBLISHABLE_KEY"] || process.env["VITE_SUPABASE_PUBLISHABLE_KEY"] || "";
-  checks.database = supabaseUrl && publishableKey ? "configured" : "missing";
-  checks.telegram = "vercel";
+
+  try {
+    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+    // Select only the singleton key. The probe never retrieves the bot token.
+    const { data: credentials, error } = await supabaseAdmin
+      .from("bot_credentials")
+      .select("id")
+      .eq("id", true)
+      .neq("bot_token", "")
+      .abortSignal(AbortSignal.timeout(3000))
+      .maybeSingle();
+
+    if (!error) {
+      checks.database = "reachable";
+      checks.telegram = credentials || process.env["TELEGRAM_BOT_TOKEN"]?.trim()
+        ? "configured"
+        : "missing";
+    }
+  } catch {
+    // Missing server configuration also makes this instance unready.
+  }
 
   return Response.json(checks, {
-    status: checks.database === "configured" ? 200 : 503,
+    status: checks.database === "reachable" && checks.telegram === "configured" ? 200 : 503,
     headers: { "Cache-Control": "no-store" },
   });
 }
