@@ -71,35 +71,55 @@ export const Route = createFileRoute("/api/public/telegram/webhook")({
         // Replay-Schutz: doppelte oder veraltete Updates werden verworfen.
         const replay = await acceptTelegramUpdate(db, update);
         if (!replay.accept) {
-          // Telegram wiederholt dieselbe update_id, wenn unser Handler nach der
-          // Zahlungsbuchung bei der Content-Zustellung fehlgeschlagen ist. In
-          // diesem Sonderfall darf der Replay-Schutz die idempotente Zustellung
-          // nicht verhindern.
-          const retryChargeId = msg?.successful_payment?.telegram_payment_charge_id as string | undefined;
-          if (replay.reason === "duplicate update_id" && retryChargeId && msg?.chat?.id) {
-            const { data: pendingPurchase } = await db
-              .from("purchases")
-              .select("id,tg_user_id,product_id,delivery_status")
-              .eq("telegram_charge_id", retryChargeId)
-              .maybeSingle();
-            if (pendingPurchase?.product_id && pendingPurchase.delivery_status !== "delivered") {
-              const { data: retryProduct } = await db.from("products").select("*").eq("id", pendingPurchase.product_id).maybeSingle();
-              const retrySettings = (await db.from("bot_settings").select("*").eq("id", true).maybeSingle()).data ?? {};
-              if (retryProduct) {
-                await deliverProduct(db, tg, msg.chat.id, retryProduct, {
-                  id: pendingPurchase.id,
-                  tg_user_id: pendingPurchase.tg_user_id,
-                }, retrySettings);
-                return Response.json({ ok: true, duplicate: true, deliveryRetried: true });
+          const payment = msg?.successful_payment;
+          const retryChargeId = payment?.telegram_payment_charge_id;
+          const isStarsRetry =
+            replay.reason === "duplicate update_id" &&
+            payment?.currency === "XTR" &&
+            typeof retryChargeId === "string" &&
+            retryChargeId.length > 0 &&
+            msg?.chat?.type === "private" &&
+            msg.chat.id === msg.from?.id;
+
+          if (!isStarsRetry) {
+            console.warn(`Telegram update abgewiesen: ${replay.reason}`);
+            return Response.json({ ok: true, ignored: replay.reason });
+          }
+
+          const { data: recordedPurchase, error: lookupError } = await db
+            .from("purchases")
+            .select("id,tg_user_id,product_id,delivery_status")
+            .eq("telegram_charge_id", retryChargeId)
+            .maybeSingle();
+          if (lookupError) throw lookupError;
+          if (recordedPurchase) {
+            if (recordedPurchase.product_id && recordedPurchase.delivery_status !== "delivered") {
+              const { data: buyer, error: buyerError } = await db
+                .from("tg_users")
+                .select("id")
+                .eq("telegram_id", msg.from.id)
+                .maybeSingle();
+              if (buyerError) throw buyerError;
+              if (buyer?.id === recordedPurchase.tg_user_id) {
+                const { data: retryProduct } = await db.from("products").select("*").eq("id", recordedPurchase.product_id).maybeSingle();
+                const retrySettings = (await db.from("bot_settings").select("*").eq("id", true).maybeSingle()).data ?? {};
+                if (retryProduct) {
+                  await deliverProduct(db, tg, msg.chat.id, retryProduct, {
+                    id: recordedPurchase.id,
+                    tg_user_id: recordedPurchase.tg_user_id,
+                  }, retrySettings);
+                  return Response.json({ ok: true, duplicate: true, deliveryRetried: true });
+                }
               }
             }
+            return Response.json({ ok: true, ignored: replay.reason });
           }
-          console.warn(`Telegram update abgewiesen: ${replay.reason}`);
-          return Response.json({ ok: true, ignored: replay.reason });
+          // The update was stored before the purchase insert failed. Resume
+          // booking through the unique Stars charge ID below.
         }
 
         const fromId = msg?.from?.id ?? update.callback_query?.from?.id ?? null;
-        if (fromId) {
+        if (fromId && replay.accept) {
           const gate = await rateLimit(db, "tg_update", String(fromId), 60, 60_000);
           if (!gate.allowed) return Response.json({ ok: true, ignored: "rate limited" });
         }
@@ -906,12 +926,8 @@ export const Route = createFileRoute("/api/public/telegram/webhook")({
               .select("id,tg_user_id,product_id,delivery_status")
               .eq("telegram_charge_id", chargeId)
               .maybeSingle();
-            if (racedPurchase) {
-              if (racedPurchase.product_id && racedPurchase.delivery_status !== "delivered") {
-                const { data: retryProduct } = await db.from("products").select("*").eq("id", racedPurchase.product_id).maybeSingle();
-                if (retryProduct) await deliver(chatId, retryProduct, { id: racedPurchase.id, tg_user_id: racedPurchase.tg_user_id });
-              }
-              return Response.json({ ok: true, duplicate: true, deliveryRetried: racedPurchase.delivery_status !== "delivered" });
+            if (racedPurchase?.tg_user_id === user.id) {
+              return Response.json({ ok: true, duplicate: true, deliveryRetried: false });
             }
             throw new Error(purchaseError?.message ?? "Zahlung konnte nicht gespeichert werden");
           }
