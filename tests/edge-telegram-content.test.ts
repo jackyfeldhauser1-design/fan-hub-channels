@@ -41,11 +41,13 @@ function grant(contentId: string, patch: Partial<Grant> = {}): Grant {
   };
 }
 
-function fixture(grants: Grant[], options: { failAccess?: boolean; trxWallet?: string; recoveryProduct?: boolean; recoveryKind?: "bundle" | "vip" | "text" | "emptyText"; subscription?: Record<string, unknown>; memberStatus?: string; existingOrders?: Array<Record<string, unknown>> } = {}) {
+function fixture(grants: Grant[], options: { failAccess?: boolean; trxWallet?: string; recoveryProduct?: boolean; recoveryKind?: "bundle" | "vip" | "text" | "emptyText"; subscription?: Record<string, unknown>; memberStatus?: string; existingOrders?: Array<Record<string, unknown>>; failFirstPurchaseInsert?: boolean } = {}) {
   const calls: Array<{ method: string; body: Record<string, unknown> }> = [];
   const accessQueries: URL[] = [];
   const requests: string[] = [];
   const orders: Array<Record<string, unknown>> = [...(options.existingOrders ?? [])];
+  const seenUpdates = new Set<number>();
+  let failPurchaseInsert = options.failFirstPurchaseInsert ?? false;
   const upstream: typeof fetch = async (input, init) => {
     const url = new URL(String(input));
     if (url.hostname === "api.telegram.org") {
@@ -57,8 +59,21 @@ function fixture(grants: Grant[], options: { failAccess?: boolean; trxWallet?: s
     if (url.pathname.includes("/storage/v1/object/sign/")) {
       return Response.json({ signedURL: "/object/sign/media-vault/example.jpg?token=test" });
     }
+    if (table === "telegram_updates" && options.failFirstPurchaseInsert) {
+      if (init?.method === "POST") {
+        const { update_id } = JSON.parse(String(init.body));
+        seenUpdates.add(update_id);
+        return new Response(null, { status: 201 });
+      }
+      const updateId = Number(url.searchParams.get("update_id")?.slice(3));
+      return Response.json(seenUpdates.has(updateId) ? [{ update_id: updateId }] : []);
+    }
     if (table === "purchases") {
       if (init?.method === "POST") {
+        if (failPurchaseInsert) {
+          failPurchaseInsert = false;
+          return Response.json({ message: "temporary purchase insert failure" }, { status: 503 });
+        }
         const order = { id: "order-id", ...JSON.parse(String(init.body)) };
         orders.push(order);
         return Response.json(order);
@@ -149,7 +164,7 @@ function fixture(grants: Grant[], options: { failAccess?: boolean; trxWallet?: s
       .flat()
       .map((button) => button.callback_data);
   }
-  return { message, tap, buttons, calls, accessQueries, requests, orders };
+  return { send, message, tap, buttons, calls, accessQueries, requests, orders };
 }
 
 describe("Supabase Telegram webhook · purchased sets", () => {
@@ -360,5 +375,37 @@ describe("Paid text recovery", () => {
     expect((await bot.tap("recoverstars_" + id)).status).toBe(200);
     expect(bot.orders[0]?.delivery_status).toBe("failed");
     expect(bot.requests).not.toContain("PATCH purchases");
+  });
+});
+
+describe("Supabase Telegram webhook · Stars retries", () => {
+  it("retries a logged payment after a failed insert and delivers the charge once", async () => {
+    const bot = fixture([], { recoveryKind: "text", failFirstPurchaseInsert: true });
+    const payment = {
+      update_id: 123,
+      message: {
+        chat: { id: telegramUser.id, type: "private" },
+        from: telegramUser,
+        successful_payment: {
+          invoice_payload: "p:" + productId,
+          telegram_payment_charge_id: "retry-charge",
+          currency: "XTR",
+          total_amount: 100,
+        },
+      },
+    };
+
+    expect((await bot.send(payment)).status).toBe(500);
+    expect(bot.orders).toHaveLength(0);
+    expect(await (await bot.send(payment)).json()).toMatchObject({ ok: true, paid: true });
+    expect(await (await bot.send(payment)).json()).toMatchObject({
+      ok: true,
+      paid: true,
+      duplicate: true,
+      delivery_status: "delivered",
+    });
+    expect(bot.orders).toHaveLength(1);
+    expect(bot.calls.filter(({ method, body }) => method === "sendMessage" && body.text === "Testtext"))
+      .toHaveLength(1);
   });
 });
