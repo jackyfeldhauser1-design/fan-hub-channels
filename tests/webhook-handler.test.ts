@@ -113,6 +113,22 @@ describe("Telegram-Webhook Integration", () => {
     expect(db.rows("subscriptions").length).toBeLessThanOrEqual(1);
   });
 
+  it("bucht eine bereits protokollierte Zahlung nach fehlgeschlagenem Kauf-Insert", async () => {
+    const run = await handler();
+    const update = paymentUpdate(19, "chg_retry_before_insert");
+    await db.from("telegram_updates").upsert({ update_id: update.update_id }, { onConflict: "update_id" });
+    expect(db.rows("purchases")).toHaveLength(0);
+
+    const retried = await run({ request: post(update) });
+    expect(retried.status).toBe(200);
+    expect(db.rows("purchases")).toHaveLength(1);
+    expect(db.rows("subscriptions")).toHaveLength(1);
+
+    await run({ request: post(update) });
+    expect(db.rows("purchases")).toHaveLength(1);
+    expect(db.rows("subscriptions")).toHaveLength(1);
+  });
+
   it("verarbeitet eine echte zweite Zahlung mit neuer Ladungs-ID", async () => {
     const run = await handler();
     await run({ request: post(paymentUpdate(20, "chg_a")) });
